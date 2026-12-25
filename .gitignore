@@ -1,0 +1,23 @@
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Laravel
+/web/vendor/
+/web/node_modules/
+/web/public/build/
+/web/storage/*.key
+
+# IDE
+.idea/
+
+# Operating system
+.DS_Store
+Thumbs.db
