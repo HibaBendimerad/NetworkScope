@@ -1,17 +1,25 @@
-
 from flask import Flask, jsonify
+
+# Import the application routes.
+from routes.health import health_bp
+from routes.equipment import equipment_bp
+
 
 # Create the Flask application.
 app = Flask(__name__)
 
 
-# Health check route.
-@app.route('/api/v1/health', methods=['GET'])
-def health():
+# Register application routes.
+app.register_blueprint(health_bp)
+app.register_blueprint(equipment_bp)
+
+
+# API welcome route.
+@app.route('/', methods=['GET'])
+def home():
     return jsonify({
-        "status": "success",
-        "message": "NetworkScope API is running",
-        "version": "1.0"
+        "message": "Welcome to NetworkScope API",
+        "status": "success"
     }), 200
 
 
