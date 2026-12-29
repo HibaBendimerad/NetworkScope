@@ -557,6 +557,8 @@ The following signatures are proposed as the integration contract. They are logi
 | `get_graph` | `filters`, `limit`, `offset` | Nodes and relationships |
 | `get_neighborhood` | `node_id`, `depth` | Neighborhood graph |
 
+**Note:** The signatures in this section are the initial proposals and are superseded by the finalized database operation interfaces defined in Section 19. Section 19 is the authoritative reference for implementation.
+
 ### 10.5 Proposed Python signatures
 
 The following signatures provide a common starting point for implementation:
@@ -1161,23 +1163,646 @@ Their request parameters, algorithms, response structures and expected behavior 
 
 Permanent Neo4j-backed CRUD implementation must begin only after this contract and the database interfaces have been approved.
 
-## 19. Pending joint decisions
 
-The following details remain to be confirmed before implementation:
+## 19. Python Database Operation Interfaces
 
-1. Final Python function names, signatures and result structures for database operations.
-2. Exact Python exception classes or error result convention.
-3. Final accepted Equipment subtype labels.
-4. Whether the proposed pagination maximum and neighborhood depth limits are accepted.
-5. Exact graph response fields required by the frontend.
-6. Final token configuration and environment setup in both applications.
-7. Confirmation of the relationship reassignment endpoint and its transaction interface.
-8. Confirmation that the database operations enforce the registry and graph integrity rules under concurrent requests.
+This section defines the Python database operation interfaces used by the Flask services to interact with Neo4j.
 
----
+These operations are internal application interfaces. They are not HTTP endpoints and must not be called directly by the React frontend.
 
-**Document status:** Draft — Pending review by Person A and Person B.
+### 19.1 General Architecture and Rules
+
+The architecture follows these responsibilities:
+
+- Flask routes handle HTTP requests and responses.
+- Flask services handle business logic, request validation, and API-level behavior.
+- The database layer executes Neo4j operations and enforces graph integrity.
+- Neo4j stores business nodes, relationships, constraints, and the internal UUID registry.
+
+The database layer must follow these general rules:
+
+1. Flask generates UUIDs for all newly created business nodes and relationships.
+2. Node and relationship UUIDs are globally unique, immutable, and never reused.
+3. A shared internal `RelationshipRegistry` node stores every UUID, for both business nodes and relationships, together with its `entity_kind` (`node` or `relationship`). Despite its name, the registry covers both entity categories.
+4. Registry entries and their corresponding graph elements must be created in the same Neo4j transaction.
+5. Registry entries must never be deleted, including when their corresponding business nodes or relationships are deleted.
+6. The internal registry must never be exposed as a business resource or included in frontend graph data.
+7. All write operations must use atomic Neo4j transactions.
+8. Graph integrity and cardinality rules must be checked within the transaction, including when concurrent requests could affect the same graph elements.
+9. Dynamic labels, relationship types, and property names must be validated against approved allowlists before constructing Cypher queries.
+10. Database operations must return structured Python data and raise the defined exceptions when an operation fails.
+
+### 19.2 Python Exception Classes
+
+The database layer uses the following exception categories:
+
+| Exception | Meaning |
+|---|---|
+| `ValidationError` | Invalid identifier, input structure, property, type, or graph configuration. |
+| `NotFoundError` | Requested node, relationship, or referenced endpoint does not exist. |
+| `ConflictError` | Uniqueness, cardinality, or graph-integrity constraint is violated. |
+| `DatabaseError` | Unexpected Neo4j or database infrastructure failure. |
+
+Flask services or error handlers translate these exceptions into the corresponding HTTP responses defined in this contract.
+
+Unexpected database errors must not expose internal Cypher queries, credentials, or sensitive database details.
+
+### 19.3 Node Operations
+
+#### 19.3.1 create_node()
+
+Signature:
+
+```python
+create_node(
+    node_type,
+    properties,
+    device_type=None,
+    initial_relationships=None
+)
+```
+
+Parameters:
+
+- `node_type`: business node type to create.
+- `properties`: dictionary containing the node properties.
+- `device_type`: required for `Equipment`; one of `Router`, `Switch`, `Firewall`, or `AccessPoint`. Must be `None` for other node types.
+- `initial_relationships`: optional list of relationships to create atomically with the node. Each entry specifies the relationship type, source, target, and properties. An endpoint may refer to `"new_node"` or an existing node UUID.
+
+Return:
+
+```python
+{
+    "node": {
+        "id": "generated-node-uuid",
+        "node_type": "Equipment",
+        "labels": ["Entity", "Equipment", "Router"],
+        "properties": {}
+    },
+    "created_relationships": [
+        {
+            "id": "generated-relationship-uuid",
+            "type": "LOCATED_AT",
+            "source_id": "generated-node-uuid",
+            "target_id": "existing-site-uuid",
+            "properties": {}
+        }
+    ]
+}
+```
+
+Validation:
+
+- Validate the node type and its properties against the graph model.
+- Check mandatory properties, accepted values, and property formats.
+- Validate the Equipment subtype label when creating an Equipment node.
+- Reject invalid or inappropriate `device_type` values.
+- Validate every initial relationship, including its type, direction, endpoint labels, and properties.
+- Verify that all referenced existing nodes exist and have the expected types.
+- Enforce mandatory relationship and cardinality rules on the resulting graph state.
+
+Errors:
+
+- `ValidationError`: invalid node type, properties, subtype, or relationship configuration.
+- `NotFoundError`: referenced existing endpoint does not exist.
+- `ConflictError`: uniqueness or graph-integrity conflict.
+- `DatabaseError`: unexpected database failure.
+
+Transaction:
+
+One atomic Neo4j write transaction must create the business node, its registry entry, all initial relationships, and their registry entries.
+
+If any operation fails, the entire transaction must be rolled back.
+
+#### 19.3.2 get_node()
+
+Signature:
+
+```python
+get_node(node_id)
+```
+
+Parameters:
+
+- `node_id`: UUID of the requested business node.
+
+Return:
+
+```python
+{
+    "id": "node-uuid",
+    "node_type": "Equipment",
+    "labels": ["Entity", "Equipment", "Router"],
+    "properties": {}
+}
+```
+
+Validation:
+
+- Validate the UUID format.
+- Verify that the registry identifies the UUID as a node.
+- Retrieve the corresponding business node.
+- Never expose internal registry nodes.
+
+Errors:
+
+- `ValidationError`: invalid UUID or UUID identifies a relationship.
+- `NotFoundError`: node does not exist.
+- `DatabaseError`: database failure.
+
+Transaction:
+
+Read-only Neo4j transaction. No database modifications.
+
+#### 19.3.3 list_nodes()
+
+Signature:
+
+```python
+list_nodes(
+    label=None,
+    filters=None,
+    page=1,
+    page_size=20
+)
+```
+
+Parameters:
+
+- `label`: optional approved business label, such as `Site`, `Equipment`, `Router`, or `Service`.
+- `filters`: optional dictionary of property/value filters.
+- `page`: requested page number, starting at 1.
+- `page_size`: number of results per page, defaulting to 20.
+
+Return:
+
+```python
+{
+    "items": [
+        {
+            "id": "node-uuid",
+            "labels": ["Entity", "Equipment", "Router"],
+            "properties": {}
+        }
+    ],
+    "pagination": {
+        "page": 1,
+        "page_size": 20,
+        "total_items": 45,
+        "total_pages": 3
+    }
+}
+```
+
+Validation:
+
+- Validate the requested label against an approved business-label allowlist.
+- Internal technical labels and registry nodes must never be selectable as business resources.
+- Validate filter property names and values for the selected label.
+- Validate that `page` and `page_size` are positive integers.
+- Maximum `page_size`: 100.
+- Never insert arbitrary user-supplied labels or property names directly into Cypher queries.
+- Apply deterministic ordering, preferably by UUID.
+
+An empty result must return an empty `items` list and zero pagination counts, not an error.
+
+Errors:
+
+- `ValidationError`: unsupported label, invalid filter, or invalid pagination values.
+- `DatabaseError`: database failure.
+
+Transaction:
+
+Read-only operation. The returned items and total count must be consistent with the same database snapshot where supported by the Neo4j transaction mechanism.
+
+#### 19.3.4 update_node()
+
+Signature:
+
+```python
+update_node(node_id, properties)
+```
+
+Parameters:
+
+- `node_id`: UUID of the node to update.
+- `properties`: dictionary containing the properties to modify.
+
+Return:
+
+```python
+{
+    "id": "node-uuid",
+    "node_type": "Equipment",
+    "labels": ["Entity", "Equipment", "Router"],
+    "properties": {}
+}
+```
+
+The return must contain the complete updated node.
+
+Validation:
+
+- Validate the UUID and verify that it identifies an existing business node.
+- The UUID is immutable and cannot be changed.
+- Ordinary property updates must not change node labels or Equipment subtype labels.
+- Only approved properties may be updated.
+- Validate all property values and recheck affected graph-integrity rules.
+- This operation uses partial-update semantics: properties not included in the request remain unchanged.
+- A `None` value means removal of an optional property, not storage of a null value. Mandatory properties cannot be removed.
+- The Flask service is responsible for translating HTTP PUT replacement semantics into the appropriate final property changes before calling this operation.
+
+Errors:
+
+- `ValidationError`: invalid UUID, relationship UUID, attempted immutable-field modification, unknown property, or invalid value.
+- `NotFoundError`: node does not exist.
+- `ConflictError`: uniqueness or graph-integrity conflict.
+- `DatabaseError`: database failure.
+
+Transaction:
+
+One atomic write transaction. The registry entry remains unchanged. Roll back if validation or the update fails.
+
+#### 19.3.5 delete_node()
+
+Signature:
+
+```python
+delete_node(node_id)
+```
+
+Parameters:
+
+- `node_id`: UUID of the node to delete.
+
+Return:
+
+```python
+{
+    "id": "deleted-node-uuid",
+    "deleted": True
+}
+```
+
+Validation and deletion rules:
+
+- Validate the UUID and verify that it identifies an existing business node.
+- Check all deletion restrictions defined by the graph model.
+- Do not perform unauthorized cascade deletion.
+- Preserve the registry entry after deleting the business node.
+- A `Site` cannot be deleted while Equipment remains located there.
+- A `Network` cannot be deleted while VLANs or IPSubnets remain connected to it.
+- Equipment cannot be deleted while NetworkInterfaces remain attached to it.
+- Deleting Equipment must not cascade-delete Services.
+- Its `HOSTS` relationships may be removed only if every affected Service retains at least one other host.
+- Other attached relationships must be handled according to explicit per-type deletion rules.
+- The operation must not silently delete dependent business nodes.
+
+Errors:
+
+- `ValidationError`: invalid UUID or UUID identifies a relationship.
+- `NotFoundError`: node does not exist.
+- `ConflictError`: deletion violates a graph-model restriction or mandatory cardinality rule.
+- `DatabaseError`: database failure.
+
+Transaction:
+
+One atomic write transaction must apply permitted relationship cleanup and delete the business node while retaining its registry entry.
+
+If any operation fails, roll back the entire transaction.
+
+### 19.4 Relationship Operations
+
+#### 19.4.1 create_relationship()
+
+Signature:
+
+```python
+create_relationship(
+    relationship_type,
+    source_id,
+    target_id,
+    properties=None
+)
+```
+
+Parameters:
+
+- `relationship_type`: approved relationship type.
+- `source_id`: source node UUID.
+- `target_id`: target node UUID.
+- `properties`: relationship properties. Defaults to `None` for relationship types that have no additional business properties.
+
+Return:
+
+```python
+{
+    "id": "relationship-uuid",
+    "type": "CONNECTED_TO",
+    "source_id": "source-node-uuid",
+    "target_id": "target-node-uuid",
+    "properties": {}
+}
+```
+
+Validation:
+
+- Validate the relationship type and property values.
+- Verify that both endpoint nodes exist.
+- Check that endpoint labels and direction are allowed for the relationship type.
+- Validate relationship-specific rules and cardinalities.
+- Generate a new UUID for the relationship.
+- For `CONNECTED_TO`, normalize direction so that the interface with the lexicographically smaller UUID is the source.
+- Distinguish the two `BELONGS_TO` cases by their endpoint types:
+  - `NetworkInterface` to `VLAN`.
+  - `VLAN` to `Network`.
+- Check all affected graph-integrity rules.
+
+Errors:
+
+- `ValidationError`: invalid relationship type, UUID format, properties, direction, or endpoint configuration.
+- `NotFoundError`: source or target node does not exist.
+- `ConflictError`: uniqueness or graph-integrity conflict.
+- `DatabaseError`: database failure.
+
+Transaction:
+
+One atomic write transaction creates the relationship and its registry entry. If either creation fails, roll back both.
+
+#### 19.4.2 get_relationship()
+
+Signature:
+
+```python
+get_relationship(relationship_id)
+```
+
+Parameters:
+
+- `relationship_id`: UUID of the requested relationship.
+
+Return:
+
+```python
+{
+    "id": "relationship-uuid",
+    "type": "CONNECTED_TO",
+    "source_id": "source-node-uuid",
+    "target_id": "target-node-uuid",
+    "properties": {}
+}
+```
+
+Validation:
+
+- Validate the UUID format.
+- Verify that the registry identifies the UUID as a relationship.
+- Retrieve the corresponding actual relationship.
+- Never expose registry data as a business resource.
+
+Errors:
+
+- `ValidationError`: invalid UUID or UUID identifies a node.
+- `NotFoundError`: relationship does not exist.
+- `DatabaseError`: database failure.
+
+Transaction:
+
+Read-only Neo4j transaction. No database modifications.
+
+#### 19.4.3 update_relationship()
+
+Signature:
+
+```python
+update_relationship(relationship_id, properties)
+```
+
+Parameters:
+
+- `relationship_id`: UUID of the relationship to update.
+- `properties`: dictionary containing the relationship properties to modify.
+
+Return:
+
+```python
+{
+    "id": "relationship-uuid",
+    "type": "CONNECTED_TO",
+    "source_id": "source-node-uuid",
+    "target_id": "target-node-uuid",
+    "properties": {}
+}
+```
+
+The return must contain the complete updated relationship.
+
+Editable properties:
+
+| Relationship type | Editable properties |
+|---|---|
+| `CONNECTED_TO` | `type`, `bandwidth`, `latency`, `status`, `cost` |
+| `DEPENDS_ON` | `dependency_type` |
+| All other relationship types | No directly editable business properties |
+
+Validation:
+
+- Verify that the UUID identifies an existing relationship.
+- Only approved relationship properties may be updated.
+- Relationship UUID, type, and endpoints are immutable through this operation.
+- Validate property values and recheck affected graph-integrity rules.
+- This operation uses partial-update semantics: properties not included remain unchanged.
+- Mandatory relationship properties cannot be removed.
+- The Flask service is responsible for translating HTTP PUT replacement semantics into the appropriate final property changes before calling this operation.
+
+Errors:
+
+- `ValidationError`: invalid UUID, attempted modification of immutable fields, unknown property, or invalid value.
+- `NotFoundError`: relationship does not exist.
+- `ConflictError`: graph-integrity conflict.
+- `DatabaseError`: database failure.
+
+Transaction:
+
+One atomic write transaction. The registry entry remains unchanged. Roll back if the update fails.
+
+#### 19.4.4 delete_relationship()
+
+Signature:
+
+```python
+delete_relationship(relationship_id)
+```
+
+Parameters:
+
+- `relationship_id`: UUID of the relationship to delete.
+
+Return:
+
+```python
+{
+    "id": "deleted-relationship-uuid",
+    "deleted": True
+}
+```
+
+Validation:
+
+- Validate the UUID and verify that the registry identifies a relationship.
+- Confirm that the actual relationship exists.
+- Check whether deletion violates mandatory cardinality rules.
+- Preserve the registry entry after deleting the relationship.
+- For example, deleting the last `HOSTS` relationship of a Service must be rejected.
+
+Errors:
+
+- `ValidationError`: invalid UUID or UUID identifies a node.
+- `NotFoundError`: relationship does not exist.
+- `ConflictError`: deletion violates a mandatory graph-model rule.
+- `DatabaseError`: database failure.
+
+Transaction:
+
+One atomic write transaction deletes the relationship but retains its registry entry. Roll back if the deletion fails.
+
+#### 19.4.5 reassign_relationship()
+
+Signature:
+
+```python
+reassign_relationship(
+    old_relationship_id,
+    new_source_id,
+    new_target_id,
+    new_properties=None,
+    related_node_updates=None
+)
+```
+
+Parameters:
+
+- `old_relationship_id`: UUID of the existing relationship.
+- `new_source_id`: UUID of the new source node.
+- `new_target_id`: UUID of the new target node.
+- `new_properties`: optional complete property set for the replacement relationship.
+- `related_node_updates`: optional dictionary containing property updates for related business nodes. These updates must be validated and applied atomically with the relationship reassignment. This is required, for example, when reassigning an interface to another IP subnet and updating its IP address.
+
+Return:
+
+```python
+{
+    "deleted_relationship": {
+        "id": "old-relationship-uuid",
+        "type": "CONNECTED_TO",
+        "source_id": "old-source-uuid",
+        "target_id": "old-target-uuid",
+        "properties": {}
+    },
+    "created_relationship": {
+        "id": "new-relationship-uuid",
+        "type": "CONNECTED_TO",
+        "source_id": "new-source-uuid",
+        "target_id": "new-target-uuid",
+        "properties": {}
+    }
+}
+```
+
+Validation:
+
+- Verify that the old relationship exists.
+- Validate the new endpoint UUIDs and confirm that both nodes exist.
+- Preserve the original relationship type.
+- Validate new endpoint labels, direction, and properties.
+- Recheck all affected cardinality and graph-integrity rules.
+- Generate a new relationship UUID. Never reuse the old UUID.
+- Apply `CONNECTED_TO` direction normalization when relevant.
+
+Property inheritance:
+
+- If `new_properties` is omitted (`None`), inherit all existing business properties from the old relationship, excluding its UUID.
+- If `new_properties` is provided, use it as the complete replacement property set after validation. Do not silently merge it with the old properties.
+- The new relationship must receive its own newly generated UUID.
+
+Errors:
+
+- `ValidationError`: invalid UUID, endpoint configuration, or properties.
+- `NotFoundError`: old relationship or a new endpoint does not exist.
+- `ConflictError`: reassignment violates a graph-integrity or cardinality rule.
+- `DatabaseError`: database failure.
+
+Transaction:
+
+One atomic write transaction must:
+
+1. Validate the old relationship and new endpoints.
+2. Validate all related node updates.
+3. Delete the old relationship.
+4. Retain the old relationship's registry entry.
+5. Create the replacement relationship with a new UUID.
+6. Create the new registry entry.
+7. Apply all validated related node property updates.
+8. Validate the resulting graph state, including all affected cardinality and integrity rules.
+9. Commit all changes together.
+
+All graph-integrity checks must be evaluated against the resulting graph state.
+
+If anything fails, roll back so that the original relationship remains unchanged.
+
+### 19.5 PUT and PATCH Integration
+
+The database update operations use partial-update semantics.
+
+The Flask service layer must distinguish the HTTP methods:
+
+- `PATCH`: apply only the supplied property changes.
+- `PUT`: validate the complete replacement representation and calculate all required property updates and removals before calling the database operation.
+
+The database layer must never allow changes to immutable identifiers, relationship types, relationship endpoints, or node labels through ordinary update operations.
+
+### 19.6 Concurrency and Graph Integrity
+
+Neo4j constraints and indexes must enforce uniqueness wherever supported.
+
+Application-level validation alone is not sufficient to guarantee uniqueness under concurrent requests.
+
+The database implementation must:
+
+- Use atomic transactions for all write operations.
+- Protect UUID allocation through the shared registry and database uniqueness constraints.
+- Handle concurrent attempts to modify the same graph elements safely.
+- Recheck mandatory cardinalities and cross-node integrity within write transactions.
+- Use appropriate locking or transactional coordination where required to prevent concurrent operations from violating graph invariants.
+- Roll back the complete operation when any integrity check fails.
+
+The registry entry and its corresponding graph element must never be committed separately.
+
+### 19.7 Scope of These Interfaces
+
+The ten operations defined in Sections 19.3 and 19.4 constitute the core node and relationship database operations.
+
+They do not replace the dedicated graph-analysis operations required by NetworkScope.
+
+The following operations will be specified separately:
+
+- `get_graph()` — retrieve graph data for topology visualization.
+- `get_neighborhood()` — retrieve the neighborhood of a node.
+- `find_path()` — find a path between two network elements.
+- `simulate_failure()` — simulate an equipment or connection failure.
+- `analyze_criticality()` — analyze the impact of failures and identify critical elements.
+- `get_dashboard_statistics()` — retrieve dashboard metrics.
+
+These operations must also exclude internal registry nodes and preserve the graph model's integrity.
+
+### 19.8 Implementation Status
+
+The interfaces in this section define the target database-layer behavior.
+
+The current in-memory Equipment CRUD implementation in Flask is temporary and will be replaced progressively by Neo4j-backed operations.
+
+Each operation must be implemented and tested before it is considered complete.
 
 **Reference graph model:** `docs/modele_graphe.md`.
 
-**Next milestone:** Joint approval of the Python database operation interfaces, followed by final API contract approval and implementation.
+**Contract status:** Core Python database operation interfaces specified; implementation and testing pending.
