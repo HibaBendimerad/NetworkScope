@@ -959,6 +959,130 @@ def _validate_created_node_cardinality(tx, node_id, node_type, properties):
                 "have an ASSIGNED_TO relationship."
             )
 
+def _validate_relationship_consistency(
+    tx,
+    relationship_type,
+    source_id,
+    target_id,
+    source_type,
+    target_type,
+):
+    """Validate cross-node consistency after creating a relationship."""
+
+    # Equipment management IP must match one of its interfaces.
+    if relationship_type == "HAS_INTERFACE":
+        result = tx.run(
+            """
+            MATCH (e:Equipment {id: $equipment_id})
+            OPTIONAL MATCH (e)-[:HAS_INTERFACE]->(i:NetworkInterface)
+            WHERE i.ip_address = e.management_ip
+            RETURN
+                e.management_ip AS management_ip,
+                count(i) AS matching_interfaces
+            """,
+            equipment_id=source_id,
+        ).single()
+
+        if (
+            result["management_ip"] is not None
+            and result["matching_interfaces"] != 1
+        ):
+            raise ValidationError(
+                "Equipment management_ip must match one of its interfaces."
+            )
+
+    # An assigned interface IP must belong to its subnet.
+    if relationship_type == "ASSIGNED_TO":
+        result = tx.run(
+            """
+            MATCH (i:NetworkInterface {id: $interface_id})
+            MATCH (i)-[:ASSIGNED_TO]->(s:IPSubnet {id: $subnet_id})
+            RETURN
+                i.ip_address AS ip_address,
+                s.network_address AS network_address,
+                s.prefix_length AS prefix_length
+            """,
+            interface_id=source_id,
+            subnet_id=target_id,
+        ).single()
+
+        if result is None or result["ip_address"] is None:
+            raise ValidationError(
+                "An interface must have an IP address before subnet assignment."
+            )
+
+        try:
+            address = ipaddress.ip_address(result["ip_address"])
+            network = ipaddress.ip_network(
+                f"{result['network_address']}/"
+                f"{result['prefix_length']}",
+                strict=True,
+            )
+        except ValueError as exc:
+            raise ValidationError(
+                "The interface IP or assigned subnet is invalid."
+            ) from exc
+
+        if address.version != network.version or address not in network:
+            raise ValidationError(
+                "The interface IP address must belong to its assigned subnet."
+            )
+
+        if (
+            isinstance(address, ipaddress.IPv4Address)
+            and address in (
+                network.network_address,
+                network.broadcast_address,
+            )
+        ):
+            raise ValidationError(
+                "An interface cannot use a subnet network or broadcast address."
+            )
+
+    # An interface's VLAN network and subnet network must match.
+    if relationship_type in {"ASSIGNED_TO", "BELONGS_TO", "CONTAINS"}:
+        interface_id = None
+        vlan_id = None
+        subnet_id = None
+
+        if relationship_type == "ASSIGNED_TO":
+            interface_id = source_id
+
+        elif relationship_type == "CONTAINS":
+            subnet_id = target_id
+
+        elif relationship_type == "BELONGS_TO":
+            if source_type == "NetworkInterface":
+                interface_id = source_id
+            elif source_type == "VLAN":
+                vlan_id = source_id
+
+        result = tx.run(
+            """
+            MATCH (i:NetworkInterface)-[:ASSIGNED_TO]->(s:IPSubnet)
+            MATCH (i)-[:BELONGS_TO]->(:VLAN)
+                  -[:BELONGS_TO]->(vlan_network:Network)
+            MATCH (subnet_network:Network)-[:CONTAINS]->(s)
+            WHERE
+                ($interface_id IS NULL OR i.id = $interface_id)
+                AND ($vlan_id IS NULL OR EXISTS {
+                    MATCH (i)-[:BELONGS_TO]->(v:VLAN)
+                    WHERE v.id = $vlan_id
+                })
+                AND ($subnet_id IS NULL OR s.id = $subnet_id)
+                AND vlan_network.id <> subnet_network.id
+            RETURN count(DISTINCT i) AS inconsistent_interfaces
+            """,
+            interface_id=interface_id,
+            vlan_id=vlan_id,
+            subnet_id=subnet_id,
+        ).single()
+
+        if result["inconsistent_interfaces"] > 0:
+            raise ValidationError(
+                "An interface VLAN and its assigned subnet must belong "
+                "to the same Network."
+            )
 
 def create_node(
     node_type,
@@ -1107,6 +1231,99 @@ def create_node(
             "An unexpected error occurred during node creation."
         ) from exc
 
+def create_relationship(
+    relationship_type,
+    source_id,
+    target_id,
+    properties=None,
+):
+    """
+    Create a relationship between two existing nodes atomically.
+    """
+
+    driver, database = _get_database_config()
+
+    def transaction_work(tx):
+        # Resolve and validate both endpoints.
+        source_id_valid = _validate_uuid(source_id, "source")
+        target_id_valid = _validate_uuid(target_id, "target")
+
+        source_type, _, source_properties = _get_existing_node(
+            tx, source_id_valid
+        )
+        target_type, _, target_properties = _get_existing_node(
+            tx, target_id_valid
+        )
+
+        # Create the relationship using the existing validated helper.
+        relationship_data = {
+            "type": relationship_type,
+            "source": source_id_valid,
+            "target": target_id_valid,
+            "properties": properties if properties is not None else {},
+        }
+
+        relationship = _create_initial_relationship(
+            tx,
+            relationship_data,
+            None,
+            None,
+        )
+
+        # Preserve mandatory relationship cardinalities.
+        _validate_created_node_cardinality(
+            tx,
+            source_id_valid,
+            source_type,
+            source_properties,
+        )
+
+        _validate_created_node_cardinality(
+            tx,
+            target_id_valid,
+            target_type,
+            target_properties,
+        )
+
+        # Validate consistency between related nodes.
+        _validate_relationship_consistency(
+            tx,
+            relationship_type,
+            source_id_valid,
+            target_id_valid,
+            source_type,
+            target_type,
+        )
+
+        return relationship
+
+    try:
+        with driver.session(database=database) as session:
+            return session.execute_write(transaction_work)
+
+    except (ValidationError, NotFoundError, ConflictError, DatabaseError):
+        raise
+
+    except ConstraintError as exc:
+        raise ConflictError(
+            "The relationship conflicts with an existing database constraint."
+        ) from exc
+
+    except TransientError as exc:
+        raise DatabaseError(
+            "The Neo4j transaction could not be completed."
+        ) from exc
+
+    except Neo4jError as exc:
+        raise DatabaseError(
+            "An unexpected Neo4j database error occurred while "
+            "creating the relationship."
+        ) from exc
+
+    except Exception as exc:
+        raise DatabaseError(
+            "An unexpected error occurred while creating the relationship."
+        ) from exc
 
 def delete_node(node_id):
     """
