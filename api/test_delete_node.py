@@ -1,52 +1,22 @@
 
 import uuid
 
-from app import app
+import pytest
+
 from database.operations import (
-    create_node,
     create_relationship,
     update_node,
     delete_node,
     _get_database_config,
 )
+
 from database.exceptions import ConflictError
 
-app.app_context().push()
 
-created = {
-    "Site": [],
-    "Network": [],
-    "IPSubnet": [],
-    "Equipment": [],
-    "NetworkInterface": [],
-    "Service": [],
-    "Application": [],
-}
-
-
-def unique_mac():
-    value = uuid.uuid4().int
-    return ":".join(
-        f"{(value >> shift) & 0xff:02X}"
-        for shift in (40, 32, 24, 16, 8, 0)
-    )
-
-
-def create_test_node(node_type, properties, device_type=None, relationships=None):
-    result = create_node(
-        node_type,
-        properties,
-        device_type=device_type,
-        initial_relationships=relationships,
-    )
-    node_id = result["node"]["id"]
-    created[node_type].append(node_id)
-    return result
-
-
-def verify_registry(node_id, entity_kind):
-    driver, database = _get_database_config()
-
+def verify_registry(driver, database, node_id, entity_kind):
+    """
+    Verify that the permanent registry entry still exists.
+    """
     with driver.session(database=database) as session:
         result = session.run(
             """
@@ -60,9 +30,10 @@ def verify_registry(node_id, entity_kind):
     assert result["entity_kind"] == entity_kind
 
 
-def verify_node_deleted(node_id):
-    driver, database = _get_database_config()
-
+def verify_node_deleted(driver, database, node_id):
+    """
+    Verify that the actual graph node no longer exists.
+    """
     with driver.session(database=database) as session:
         result = session.run(
             """
@@ -75,342 +46,376 @@ def verify_node_deleted(node_id):
     assert result["total"] == 0
 
 
-try:
-    print("\n--- Creating temporary graph data ---")
+def node_still_exists(driver, database, node_id):
+    """
+    Check whether a graph node still exists.
+    """
+    with driver.session(database=database) as session:
+        result = session.run(
+            """
+            MATCH (n:Entity {id: $id})
+            RETURN count(n) AS total
+            """,
+            id=node_id,
+        ).single()
 
-    site = create_test_node(
-        "Site",
-        {
-            "name": "Delete Node Test Site",
-            "location": "Test",
-        },
-    )
+    return result["total"] > 0
 
-    network = create_test_node(
-        "Network",
-        {
-            "name": "Delete Node Test Network",
-            "network_type": "LAN",
-        },
-    )
 
-    subnet = create_test_node(
-        "IPSubnet",
-        {
-            "network_address": "10.251.10.0",
-            "prefix_length": 24,
-        },
-        relationships=[
+def test_delete_node_scenarios(
+    create_test_node,
+    unique_mac,
+    neo4j_driver,
+    created_node_ids,
+):
+    """
+    Test node deletion restrictions, successful deletions,
+    and preservation of registry entries.
+    """
+
+    driver, database = neo4j_driver
+
+    # Keep track of nodes by type for dependency-aware cleanup.
+    created = {
+        "Site": [],
+        "Network": [],
+        "IPSubnet": [],
+        "Equipment": [],
+        "NetworkInterface": [],
+        "Service": [],
+        "Application": [],
+    }
+
+    def create(node_type, properties, device_type=None, relationships=None):
+        result = create_test_node(
+            node_type,
+            properties,
+            device_type=device_type,
+            relationships=relationships,
+        )
+
+        created[node_type].append(result["node"]["id"])
+
+        return result
+
+    def delete_and_untrack(node_id):
+        """
+        Delete a node and remove it from automatic fixture cleanup.
+        """
+        result = delete_node(node_id)
+
+        assert result["deleted"] is True
+
+        if node_id in created_node_ids:
+            created_node_ids.remove(node_id)
+
+        return result
+
+    try:
+        # --------------------------------------------------
+        # Prepare temporary graph data
+        # --------------------------------------------------
+
+        site = create(
+            "Site",
             {
-                "type": "CONTAINS",
-                "source": network["node"]["id"],
-                "target": "new_node",
-            }
-        ],
-    )
-
-    equipment1 = create_test_node(
-        "Equipment",
-        {
-            "name": "Delete Node Router 1",
-            "vendor": "TestVendor",
-            "model": "TestModel",
-            "mac_address": unique_mac(),
-            "management_ip": "10.251.10.10",
-        },
-        device_type="Router",
-        relationships=[
-            {
-                "type": "LOCATED_AT",
-                "source": "new_node",
-                "target": site["node"]["id"],
-            }
-        ],
-    )
-
-    interface1 = create_test_node(
-        "NetworkInterface",
-        {
-            "name": "delete-node-management-interface",
-            "mac_address": unique_mac(),
-            "ip_address": "10.251.10.10",
-            "status": "active",
-        },
-        relationships=[
-            {
-                "type": "HAS_INTERFACE",
-                "source": equipment1["node"]["id"],
-                "target": "new_node",
+                "name": f"Delete Node Test Site {uuid.uuid4().hex[:8]}",
+                "location": "Test",
             },
+        )
+
+        network = create(
+            "Network",
             {
-                "type": "ASSIGNED_TO",
-                "source": "new_node",
-                "target": subnet["node"]["id"],
+                "name": f"Delete Node Test Network {uuid.uuid4().hex[:8]}",
+                "network_type": "LAN",
             },
-        ],
-    )
+        )
 
-    interface2 = create_test_node(
-        "NetworkInterface",
-        {
-            "name": "delete-node-secondary-interface",
-            "mac_address": unique_mac(),
-            "status": "active",
-        },
-        relationships=[
+        subnet = create(
+            "IPSubnet",
             {
-                "type": "HAS_INTERFACE",
-                "source": equipment1["node"]["id"],
-                "target": "new_node",
-            }
-        ],
-    )
+                "network_address": "10.251.10.0",
+                "prefix_length": 24,
+            },
+            relationships=[
+                {
+                    "type": "CONTAINS",
+                    "source": network["node"]["id"],
+                    "target": "new_node",
+                }
+            ],
+        )
 
-    service = create_test_node(
-        "Service",
-        {
-            "name": "Delete Node Test Service",
-            "type": "HTTP",
-            "criticality": "high",
-            "status": "active",
-        },
-        relationships=[
+        equipment1 = create(
+            "Equipment",
             {
-                "type": "HOSTS",
-                "source": equipment1["node"]["id"],
-                "target": "new_node",
-            }
-        ],
-    )
+                "name": "Delete Node Router 1",
+                "vendor": "TestVendor",
+                "model": "TestModel",
+                "mac_address": unique_mac(),
+                "management_ip": "10.251.10.10",
+            },
+            device_type="Router",
+            relationships=[
+                {
+                    "type": "LOCATED_AT",
+                    "source": "new_node",
+                    "target": site["node"]["id"],
+                }
+            ],
+        )
 
-    equipment1_id = equipment1["node"]["id"]
-    interface1_id = interface1["node"]["id"]
-    interface2_id = interface2["node"]["id"]
-    service_id = service["node"]["id"]
-    subnet_id = subnet["node"]["id"]
-    network_id = network["node"]["id"]
-    site_id = site["node"]["id"]
-
-    print("PASSED - Temporary graph data created.")
-
-    print("\n--- Test 1: Refuse Site deletion while Equipment exists ---")
-
-    try:
-        delete_node(site_id)
-        raise AssertionError("Site with Equipment was deleted.")
-    except ConflictError:
-        print("PASSED - Site deletion rejected.")
-
-    print("\n--- Test 2: Refuse Network deletion while IPSubnet exists ---")
-
-    try:
-        delete_node(network_id)
-        raise AssertionError("Network with IPSubnet was deleted.")
-    except ConflictError:
-        print("PASSED - Network deletion rejected.")
-
-    print("\n--- Test 3: Refuse IPSubnet deletion while assigned IP exists ---")
-
-    try:
-        delete_node(subnet_id)
-        raise AssertionError("IPSubnet with an assigned IP was deleted.")
-    except ConflictError:
-        print("PASSED - IPSubnet deletion rejected.")
-
-    print("\n--- Test 4: Refuse Equipment deletion with interfaces ---")
-
-    try:
-        delete_node(equipment1_id)
-        raise AssertionError("Equipment with interfaces was deleted.")
-    except ConflictError:
-        print("PASSED - Equipment deletion rejected.")
-
-    print("\n--- Test 5: Protect the management interface ---")
-
-    try:
-        delete_node(interface1_id)
-        raise AssertionError("Management interface was deleted.")
-    except ConflictError:
-        print("PASSED - Management interface deletion rejected.")
-
-    print("\n--- Test 6: Delete a secondary interface ---")
-
-    result = delete_node(interface2_id)
-
-    assert result["deleted"] is True
-    verify_node_deleted(interface2_id)
-    verify_registry(interface2_id, "node")
-
-    print("PASSED - Secondary interface deleted and registry preserved.")
-
-    print("\n--- Test 7: Protect the last Service host ---")
-
-    # Clear management IP so the management interface can be deleted.
-    update_node(
-        equipment1_id,
-        {"management_ip": None},
-    )
-
-    delete_node(interface1_id)
-
-    verify_node_deleted(interface1_id)
-    verify_registry(interface1_id, "node")
-
-    try:
-        delete_node(equipment1_id)
-        raise AssertionError("Equipment hosting the only Service was deleted.")
-    except ConflictError:
-        print("PASSED - Last Service host protection works.")
-
-    print("\n--- Test 8: Allow Equipment deletion with another Service host ---")
-
-    equipment2 = create_test_node(
-        "Equipment",
-        {
-            "name": "Delete Node Router 2",
-            "vendor": "TestVendor",
-            "model": "TestModel",
-            "mac_address": unique_mac(),
-        },
-        device_type="Router",
-        relationships=[
+        interface1 = create(
+            "NetworkInterface",
             {
-                "type": "LOCATED_AT",
-                "source": "new_node",
-                "target": site_id,
-            }
-        ],
-    )
+                "name": "delete-node-management-interface",
+                "mac_address": unique_mac(),
+                "ip_address": "10.251.10.10",
+                "status": "active",
+            },
+            relationships=[
+                {
+                    "type": "HAS_INTERFACE",
+                    "source": equipment1["node"]["id"],
+                    "target": "new_node",
+                },
+                {
+                    "type": "ASSIGNED_TO",
+                    "source": "new_node",
+                    "target": subnet["node"]["id"],
+                },
+            ],
+        )
 
-    equipment2_id = equipment2["node"]["id"]
+        interface2 = create(
+            "NetworkInterface",
+            {
+                "name": "delete-node-secondary-interface",
+                "mac_address": unique_mac(),
+                "status": "active",
+            },
+            relationships=[
+                {
+                    "type": "HAS_INTERFACE",
+                    "source": equipment1["node"]["id"],
+                    "target": "new_node",
+                }
+            ],
+        )
 
-    create_relationship(
-        "HOSTS",
-        equipment2_id,
-        service_id,
-    )
+        service = create(
+            "Service",
+            {
+                "name": "Delete Node Test Service",
+                "type": "HTTP",
+                "criticality": "high",
+                "status": "active",
+            },
+            relationships=[
+                {
+                    "type": "HOSTS",
+                    "source": equipment1["node"]["id"],
+                    "target": "new_node",
+                }
+            ],
+        )
 
-    result = delete_node(equipment1_id)
+        equipment1_id = equipment1["node"]["id"]
+        interface1_id = interface1["node"]["id"]
+        interface2_id = interface2["node"]["id"]
+        service_id = service["node"]["id"]
+        subnet_id = subnet["node"]["id"]
+        network_id = network["node"]["id"]
+        site_id = site["node"]["id"]
 
-    assert result["deleted"] is True
-    verify_node_deleted(equipment1_id)
-    verify_registry(equipment1_id, "node")
+        # --------------------------------------------------
+        # Test 1: Protect Site while Equipment exists
+        # --------------------------------------------------
 
-    print("PASSED - Equipment deleted while Service retains another host.")
+        with pytest.raises(ConflictError):
+            delete_node(site_id)
 
-    print("\n--- Test 9: Delete Service and preserve its registry ---")
+        # --------------------------------------------------
+        # Test 2: Protect Network while IPSubnet exists
+        # --------------------------------------------------
 
-    result = delete_node(service_id)
+        with pytest.raises(ConflictError):
+            delete_node(network_id)
 
-    assert result["deleted"] is True
-    verify_node_deleted(service_id)
-    verify_registry(service_id, "node")
+        # --------------------------------------------------
+        # Test 3: Protect IPSubnet while an IP is assigned
+        # --------------------------------------------------
 
-    print("PASSED - Service deleted and registry preserved.")
+        with pytest.raises(ConflictError):
+            delete_node(subnet_id)
 
-    print("\n--- Test 10: Delete remaining standalone Equipment ---")
+        # --------------------------------------------------
+        # Test 4: Protect Equipment while interfaces exist
+        # --------------------------------------------------
 
-    result = delete_node(equipment2_id)
+        with pytest.raises(ConflictError):
+            delete_node(equipment1_id)
 
-    assert result["deleted"] is True
-    verify_node_deleted(equipment2_id)
-    verify_registry(equipment2_id, "node")
+        # --------------------------------------------------
+        # Test 5: Protect the management interface
+        # --------------------------------------------------
 
-    print("PASSED - Equipment deleted.")
+        with pytest.raises(ConflictError):
+            delete_node(interface1_id)
 
-    print("\n--- Test 11: Delete IPSubnet and Network ---")
+        # --------------------------------------------------
+        # Test 6: Delete a secondary interface
+        # --------------------------------------------------
 
-    result = delete_node(subnet_id)
-    assert result["deleted"] is True
-    verify_registry(subnet_id, "node")
+        result = delete_and_untrack(interface2_id)
 
-    result = delete_node(network_id)
-    assert result["deleted"] is True
-    verify_registry(network_id, "node")
+        assert result["deleted"] is True
 
-    print("PASSED - IPSubnet and Network deleted.")
+        verify_node_deleted(driver, database, interface2_id)
+        verify_registry(driver, database, interface2_id, "node")
 
-    print("\n--- Test 12: Delete Site ---")
+        # --------------------------------------------------
+        # Test 7: Protect the last Service host
+        # --------------------------------------------------
 
-    result = delete_node(site_id)
+        # Clear the management IP before deleting its interface.
+        update_node(
+            equipment1_id,
+            {"management_ip": None},
+        )
 
-    assert result["deleted"] is True
-    verify_node_deleted(site_id)
-    verify_registry(site_id, "node")
+        delete_and_untrack(interface1_id)
 
-    print("PASSED - Site deleted and registry preserved.")
+        verify_node_deleted(driver, database, interface1_id)
+        verify_registry(driver, database, interface1_id, "node")
 
-    print("\nALL DELETE_NODE TESTS COMPLETED SUCCESSFULLY.")
+        with pytest.raises(ConflictError):
+            delete_node(equipment1_id)
 
-except Exception as exc:
-    print(f"\nTEST FAILURE: {type(exc).__name__}: {exc}")
-    raise
+        # --------------------------------------------------
+        # Test 8: Allow Equipment deletion when another host exists
+        # --------------------------------------------------
 
+        equipment2 = create(
+            "Equipment",
+            {
+                "name": "Delete Node Router 2",
+                "vendor": "TestVendor",
+                "model": "TestModel",
+                "mac_address": unique_mac(),
+            },
+            device_type="Router",
+            relationships=[
+                {
+                    "type": "LOCATED_AT",
+                    "source": "new_node",
+                    "target": site_id,
+                }
+            ],
+        )
 
-finally:
-    print("\n--- Cleaning remaining temporary nodes ---")
+        equipment2_id = equipment2["node"]["id"]
 
-    driver, database = _get_database_config()
+        create_relationship(
+            "HOSTS",
+            equipment2_id,
+            service_id,
+        )
 
-    def node_still_exists(node_id):
-        with driver.session(database=database) as session:
-            result = session.run(
-                """
-                MATCH (n:Entity {id: $id})
-                RETURN count(n) AS total
-                """,
-                id=node_id,
-            ).single()
+        delete_and_untrack(equipment1_id)
 
-        return result["total"] > 0
+        verify_node_deleted(driver, database, equipment1_id)
+        verify_registry(driver, database, equipment1_id, "node")
 
-    # Clear management IPs only for Equipment that still exists.
-    for equipment_id in reversed(created["Equipment"]):
-        try:
-            if node_still_exists(equipment_id):
-                update_node(equipment_id, {"management_ip": None})
-        except Exception as exc:
-            print(f"Cleanup warning for management IP {equipment_id}: {exc}")
+        # --------------------------------------------------
+        # Test 9: Delete Service and preserve its registry
+        # --------------------------------------------------
 
-    # Delete only interfaces that still exist.
-    for node_id in reversed(created["NetworkInterface"]):
-        try:
-            if node_still_exists(node_id):
-                delete_node(node_id)
-                print(f"Cleaned NetworkInterface: {node_id}")
-            else:
-                print(f"Skipped already deleted NetworkInterface: {node_id}")
-        except Exception as exc:
-            print(f"Cleanup warning for interface {node_id}: {exc}")
+        delete_and_untrack(service_id)
 
-    # Remove Services before their Equipment hosts.
-    for node_id in reversed(created["Service"]):
-        try:
-            if node_still_exists(node_id):
-                delete_node(node_id)
-                print(f"Cleaned Service: {node_id}")
-            else:
-                print(f"Skipped already deleted Service: {node_id}")
-        except Exception as exc:
-            print(f"Cleanup warning for Service {node_id}: {exc}")
+        verify_node_deleted(driver, database, service_id)
+        verify_registry(driver, database, service_id, "node")
 
-    for node_id in reversed(created["Equipment"]):
-        try:
-            if node_still_exists(node_id):
-                delete_node(node_id)
-                print(f"Cleaned Equipment: {node_id}")
-            else:
-                print(f"Skipped already deleted Equipment: {node_id}")
-        except Exception as exc:
-            print(f"Cleanup warning for Equipment {node_id}: {exc}")
+        # --------------------------------------------------
+        # Test 10: Delete remaining standalone Equipment
+        # --------------------------------------------------
 
-    for node_type in ("Application", "IPSubnet", "Network", "Site"):
-        for node_id in reversed(created[node_type]):
+        delete_and_untrack(equipment2_id)
+
+        verify_node_deleted(driver, database, equipment2_id)
+        verify_registry(driver, database, equipment2_id, "node")
+
+        # --------------------------------------------------
+        # Test 11: Delete IPSubnet and Network
+        # --------------------------------------------------
+
+        delete_and_untrack(subnet_id)
+        verify_registry(driver, database, subnet_id, "node")
+
+        delete_and_untrack(network_id)
+        verify_registry(driver, database, network_id, "node")
+
+        # --------------------------------------------------
+        # Test 12: Delete Site
+        # --------------------------------------------------
+
+        delete_and_untrack(site_id)
+
+        verify_node_deleted(driver, database, site_id)
+        verify_registry(driver, database, site_id, "node")
+
+    finally:
+        # --------------------------------------------------
+        # Dependency-aware cleanup
+        # --------------------------------------------------
+
+        cleanup_errors = []
+
+        # First clear management IPs for remaining Equipment.
+        for equipment_id in reversed(created["Equipment"]):
             try:
-                if node_still_exists(node_id):
-                    delete_node(node_id)
-                    print(f"Cleaned {node_type}: {node_id}")
-                else:
-                    print(f"Skipped already deleted {node_type}: {node_id}")
+                if node_still_exists(driver, database, equipment_id):
+                    update_node(
+                        equipment_id,
+                        {"management_ip": None},
+                    )
             except Exception as exc:
-                print(f"Cleanup warning for {node_type} {node_id}: {exc}")
+                cleanup_errors.append(
+                    f"Management IP cleanup failed for "
+                    f"{equipment_id}: {type(exc).__name__}: {exc}"
+                )
+
+        # Delete Services before their Equipment hosts.
+        cleanup_order = (
+            "Service",
+            "NetworkInterface",
+            "Equipment",
+            "Application",
+            "IPSubnet",
+            "Network",
+            "Site",
+        )
+
+        for node_type in cleanup_order:
+            for node_id in reversed(created[node_type]):
+                try:
+                    if node_still_exists(driver, database, node_id):
+                        delete_node(node_id)
+
+                    # Remove successfully handled nodes from
+                    # the shared fixture to avoid duplicate cleanup.
+                    if node_id in created_node_ids:
+                        created_node_ids.remove(node_id)
+
+                except Exception as exc:
+                    cleanup_errors.append(
+                        f"{node_type} cleanup failed for "
+                        f"{node_id}: {type(exc).__name__}: {exc}"
+                    )
+
+        if cleanup_errors:
+            pytest.fail(
+                "Temporary graph cleanup failed:\n"
+                + "\n".join(cleanup_errors)
+            )

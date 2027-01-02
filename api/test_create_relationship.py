@@ -1,50 +1,33 @@
 
-import uuid
+import pytest
 
-from database.operations import (
-    create_node,
-    create_relationship,
-    delete_node,
-    get_node,
-)
+from database.operations import create_relationship
 from database.exceptions import (
     ValidationError,
     ConflictError,
-    NotFoundError,
 )
-from app import app
-
-app.app_context().push()
-
-created_ids = []
 
 
-def unique_mac():
-    value = uuid.uuid4().int
-    return ":".join(
-        f"{(value >> shift) & 0xff:02X}"
-        for shift in (40, 32, 24, 16, 8, 0)
-    )
+def test_create_relationship_scenarios(
+    create_test_node,
+    unique_mac,
+    neo4j_driver,
+):
+    """
+    Test relationship creation, validation, consistency,
+    rollback behavior, and dependency cycle prevention.
+    """
 
-
-def create_test_node(node_type, properties, device_type=None, relationships=None):
-    result = create_node(
-        node_type,
-        properties,
-        device_type=device_type,
-        initial_relationships=relationships,
-    )
-    node_id = result["node"]["id"]
-    created_ids.append(node_id)
-    return result
-
-
-try:
-    print("\n--- Creating temporary nodes ---")
+    # --------------------------------------------------
+    # Prepare common test nodes
+    # --------------------------------------------------
 
     site = create_test_node(
         "Site",
-        {"name": "Relationship Test Site", "location": "Test"},
+        {
+            "name": "Relationship Test Site",
+            "location": "Test",
+        },
     )
 
     equipment = create_test_node(
@@ -97,9 +80,9 @@ try:
         ],
     )
 
-    print("PASSED - Temporary nodes created.")
-
-    print("\n--- Test 1: Valid CONNECTED_TO ---")
+    # --------------------------------------------------
+    # Test 1: Valid CONNECTED_TO relationship
+    # --------------------------------------------------
 
     connection = create_relationship(
         "CONNECTED_TO",
@@ -115,14 +98,14 @@ try:
     )
 
     assert connection["type"] == "CONNECTED_TO"
+
+    # The implementation normalizes the endpoint order.
     assert connection["source_id"] < connection["target_id"]
 
-    print("PASSED - CONNECTED_TO created and UUID direction normalized.")
+    # --------------------------------------------------
+    # Test 2: Multiple CONNECTED_TO relationships
+    # --------------------------------------------------
 
-    print("\n--- Test 2: Duplicate CONNECTED_TO ---")
-
-    # CONNECTED_TO allows multiple relationships between the same pair
-    # according to the current implementation, so this must succeed.
     second_connection = create_relationship(
         "CONNECTED_TO",
         interface1["node"]["id"],
@@ -136,39 +119,36 @@ try:
         },
     )
 
-    print("PASSED - Multiple CONNECTED_TO links are accepted.")
+    assert second_connection["type"] == "CONNECTED_TO"
+    assert second_connection["id"] != connection["id"]
 
-    print("\n--- Test 3: Invalid endpoint direction ---")
+    # --------------------------------------------------
+    # Test 3: Invalid endpoint direction
+    # --------------------------------------------------
 
-    try:
+    with pytest.raises(ValidationError):
         create_relationship(
             "LOCATED_AT",
             interface1["node"]["id"],
             site["node"]["id"],
         )
-        raise AssertionError("Invalid relationship was accepted.")
-    except ValidationError:
-        print("PASSED - Invalid endpoint direction rejected.")
 
-    print("\n--- Test 4: Duplicate HAS_INTERFACE ---")
+    # --------------------------------------------------
+    # Test 4: Duplicate HAS_INTERFACE
+    # --------------------------------------------------
 
-    try:
+    with pytest.raises(ConflictError):
         create_relationship(
             "HAS_INTERFACE",
             equipment["node"]["id"],
             interface1["node"]["id"],
         )
-        raise AssertionError("Duplicate relationship was accepted.")
-    except ConflictError:
-        print("PASSED - Duplicate HAS_INTERFACE rejected.")
 
-    print("\n--- Test 5: Rollback verification ---")
+    # --------------------------------------------------
+    # Test 5: Verify rollback after failed creation
+    # --------------------------------------------------
 
-    # The invalid relation must not have been created.
-    # The interface must still have exactly one HAS_INTERFACE relation.
-    from database.operations import _get_database_config
-
-    driver, database = _get_database_config()
+    driver, database = neo4j_driver
 
     with driver.session(database=database) as session:
         result = session.run(
@@ -180,25 +160,35 @@ try:
             id=interface1["node"]["id"],
         ).single()
 
+    assert result is not None
     assert result["total"] == 1
 
-    print("PASSED - Failed creation did not modify the graph.")
-
-    print("\n--- Test 6: VLAN and subnet network consistency ---")
+    # --------------------------------------------------
+    # Test 6: VLAN and subnet network consistency
+    # --------------------------------------------------
 
     network_a = create_test_node(
         "Network",
-        {"name": "Consistency Network A", "network_type": "LAN"},
+        {
+            "name": "Consistency Network A",
+            "network_type": "LAN",
+        },
     )
 
     network_b = create_test_node(
         "Network",
-        {"name": "Consistency Network B", "network_type": "LAN"},
+        {
+            "name": "Consistency Network B",
+            "network_type": "LAN",
+        },
     )
 
     vlan = create_test_node(
         "VLAN",
-        {"vlan_id": 3100, "name": "Consistency VLAN"},
+        {
+            "vlan_id": 3100,
+            "name": "Consistency VLAN",
+        },
         relationships=[
             {
                 "type": "BELONGS_TO",
@@ -224,41 +214,39 @@ try:
     )
 
     interface3 = create_test_node(
-            "NetworkInterface",
-           {
+        "NetworkInterface",
+        {
             "name": "test-interface-consistency",
             "mac_address": unique_mac(),
             "ip_address": "10.20.30.10",
             "status": "active",
-           },
-            relationships=[
-              {
+        },
+        relationships=[
+            {
                 "type": "HAS_INTERFACE",
                 "source": equipment["node"]["id"],
                 "target": "new_node",
-              },
-              {
+            },
+            {
                 "type": "ASSIGNED_TO",
                 "source": "new_node",
                 "target": subnet["node"]["id"],
-              },
-            ],
-     ) 
+            },
+        ],
+    )
 
-    # The VLAN belongs to Network A, but the subnet belongs to Network B.
-    try:
+    # The VLAN belongs to Network A, while the subnet belongs
+    # to Network B. This relationship must be rejected.
+    with pytest.raises(ValidationError):
         create_relationship(
             "BELONGS_TO",
             interface3["node"]["id"],
             vlan["node"]["id"],
         )
-        raise AssertionError(
-            "Inconsistent VLAN and subnet networks were accepted."
-        )
-    except ValidationError:
-        print("PASSED - Inconsistent VLAN/subnet networks rejected.")
 
-    print("\n--- Test 7: DEPENDS_ON cycle prevention ---")
+    # --------------------------------------------------
+    # Test 7: DEPENDS_ON cycle prevention
+    # --------------------------------------------------
 
     service_a = create_test_node(
         "Service",
@@ -294,40 +282,25 @@ try:
         ],
     )
 
-    # First dependency: A depends on B.
-    create_relationship(
+    # First dependency: Service A depends on Service B.
+    first_dependency = create_relationship(
         "DEPENDS_ON",
         service_a["node"]["id"],
         service_b["node"]["id"],
-        {"dependency_type": "mandatory"},
+        {
+            "dependency_type": "mandatory",
+        },
     )
 
-    print("PASSED - First DEPENDS_ON relationship created.")
+    assert first_dependency["type"] == "DEPENDS_ON"
 
-    # Reverse dependency would create a cycle.
-    try:
+    # The reverse dependency would create a cycle.
+    with pytest.raises(ValidationError):
         create_relationship(
             "DEPENDS_ON",
             service_b["node"]["id"],
             service_a["node"]["id"],
-            {"dependency_type": "mandatory"},
+            {
+                "dependency_type": "mandatory",
+            },
         )
-        raise AssertionError("DEPENDS_ON cycle was accepted.")
-    except ValidationError:
-        print("PASSED - DEPENDS_ON cycle rejected.")
-
-    print("\nALL TESTS COMPLETED SUCCESSFULLY.")
-
-except Exception as exc:
-    print(f"\nTEST FAILURE: {type(exc).__name__}: {exc}")
-    raise
-
-finally:
-    print("\n--- Cleaning temporary nodes ---")
-
-    for node_id in reversed(created_ids):
-        try:
-            delete_node(node_id)
-            print(f"Cleaned: {node_id}")
-        except Exception as exc:
-            print(f"Cleanup warning for {node_id}: {exc}")

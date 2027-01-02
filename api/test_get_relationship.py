@@ -1,51 +1,33 @@
 
 import uuid
 
-
 from database.operations import (
-    create_node,
     create_relationship,
-    delete_node,
     get_relationship,
 )
+
 from database.exceptions import (
     ValidationError,
     NotFoundError,
 )
 
-from app import app
 
-app.app_context().push()
+def test_get_relationship_scenarios(
+    create_test_node,
+    unique_mac,
+):
+    """
+    Test relationship retrieval, UUID validation,
+    and read-only behavior.
+    """
 
-created_ids = []
-
-
-def unique_mac():
-    value = uuid.uuid4().int
-    return ":".join(
-        f"{(value >> shift) & 0xff:02X}"
-        for shift in (40, 32, 24, 16, 8, 0)
-    )
-
-
-def create_test_node(node_type, properties, device_type=None, relationships=None):
-    result = create_node(
-        node_type,
-        properties,
-        device_type=device_type,
-        initial_relationships=relationships,
-    )
-    node_id = result["node"]["id"]
-    created_ids.append(node_id)
-    return result
-
-
-try:
-    print("\n--- Creating temporary nodes ---")
-
+    # Prepare temporary nodes.
     site = create_test_node(
         "Site",
-        {"name": "Get Relationship Test Site", "location": "Test"},
+        {
+            "name": f"Get Relationship Test Site {uuid.uuid4().hex[:8]}",
+            "location": "Test",
+        },
     )
 
     equipment = create_test_node(
@@ -98,10 +80,7 @@ try:
         ],
     )
 
-    print("PASSED - Temporary nodes created.")
-
-    print("\n--- Creating test relationship ---")
-
+    # Create a test relationship.
     connection = create_relationship(
         "CONNECTED_TO",
         interface1["node"]["id"],
@@ -117,10 +96,7 @@ try:
 
     relationship_id = connection["id"]
 
-    print("PASSED - Test relationship created.")
-
-    print("\n--- Test 1: Retrieve an existing relationship ---")
-
+    # Test 1: Retrieve an existing relationship.
     result = get_relationship(relationship_id)
 
     assert result["id"] == relationship_id
@@ -129,56 +105,32 @@ try:
     assert result["target_id"] == connection["target_id"]
     assert result["properties"] == connection["properties"]
 
-    print("PASSED - Existing relationship retrieved correctly.")
-
-    print("\n--- Test 2: Retrieve a nonexistent relationship ---")
-
+    # Test 2: Reject a nonexistent relationship.
     unknown_id = str(uuid.uuid4())
 
     try:
         get_relationship(unknown_id)
-        raise AssertionError("A nonexistent relationship was accepted.")
+        assert False, "A nonexistent relationship was accepted."
     except NotFoundError:
-        print("PASSED - Nonexistent relationship rejected.")
+        pass
 
-    print("\n--- Test 3: Reject a node UUID ---")
-
+    # Test 3: Reject a node UUID.
     try:
         get_relationship(site["node"]["id"])
-        raise AssertionError("A node UUID was accepted as a relationship.")
+        assert False, "A node UUID was accepted as a relationship."
     except ValidationError:
-        print("PASSED - Node UUID rejected.")
+        pass
 
-    print("\n--- Test 4: Reject an invalid UUID ---")
-
+    # Test 4: Reject an invalid UUID.
     try:
         get_relationship("invalid-uuid")
-        raise AssertionError("An invalid UUID was accepted.")
+        assert False, "An invalid UUID was accepted."
     except ValidationError:
-        print("PASSED - Invalid UUID rejected.")
+        pass
 
-    print("\n--- Test 5: Verify read-only behavior ---")
-
+    # Test 5: Verify read-only behavior.
     first_read = get_relationship(relationship_id)
     second_read = get_relationship(relationship_id)
 
     assert first_read == second_read
     assert first_read["id"] == relationship_id
-
-    print("PASSED - Repeated reads returned identical data.")
-
-    print("\nALL GET RELATIONSHIP TESTS PASSED.")
-
-except Exception as exc:
-    print(f"\nTEST FAILURE: {type(exc).__name__}: {exc}")
-    raise
-
-finally:
-    print("\n--- Cleaning temporary nodes ---")
-
-    for node_id in reversed(created_ids):
-        try:
-            delete_node(node_id)
-            print(f"Cleaned: {node_id}")
-        except Exception as exc:
-            print(f"Cleanup warning for {node_id}: {exc}")

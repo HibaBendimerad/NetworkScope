@@ -1,48 +1,19 @@
 
-import uuid
+import pytest
 
-from app import app
-
-from database.operations import create_node, delete_node
 from database.exceptions import ValidationError
 
 
-app.app_context().push()
-
-created_ids = []
-
-
-def unique_mac():
-    value = uuid.uuid4().int
-
-    return ":".join(
-        f"{(value >> shift) & 0xff:02X}"
-        for shift in (40, 32, 24, 16, 8, 0)
-    )
-
-
-def create_test_node(
-    node_type,
-    properties,
-    device_type=None,
-    relationships=None,
+def test_create_node_with_initial_relationships(
+    create_test_node,
+    unique_mac,
 ):
-    result = create_node(
-        node_type,
-        properties,
-        device_type=device_type,
-        initial_relationships=relationships,
-    )
+    """
+    Verify that nodes can be created with valid initial relationships
+    and that inconsistent initial relationships are rejected.
+    """
 
-    node_id = result["node"]["id"]
-    created_ids.append(node_id)
-
-    return result
-
-
-try:
-    print("\n--- Preparing test data ---")
-
+    # Create a Site.
     site = create_test_node(
         "Site",
         {
@@ -51,6 +22,10 @@ try:
         },
     )
 
+    assert site["node"]["id"]
+    assert site["node"]["labels"]
+
+    # Create an Equipment connected to the Site.
     equipment = create_test_node(
         "Equipment",
         {
@@ -69,6 +44,14 @@ try:
         ],
     )
 
+    assert equipment["node"]["id"]
+    assert len(equipment["created_relationships"]) == 1
+    assert (
+        equipment["created_relationships"][0]["type"]
+        == "LOCATED_AT"
+    )
+
+    # Create two independent Networks.
     network_a = create_test_node(
         "Network",
         {
@@ -85,6 +68,10 @@ try:
         },
     )
 
+    assert network_a["node"]["id"]
+    assert network_b["node"]["id"]
+
+    # Create a VLAN belonging to Network A.
     vlan = create_test_node(
         "VLAN",
         {
@@ -100,6 +87,11 @@ try:
         ],
     )
 
+    assert vlan["node"]["id"]
+    assert len(vlan["created_relationships"]) == 1
+    assert vlan["created_relationships"][0]["type"] == "BELONGS_TO"
+
+    # Create an IPSubnet contained in Network B.
     subnet = create_test_node(
         "IPSubnet",
         {
@@ -115,14 +107,15 @@ try:
         ],
     )
 
-    print("PASSED - Test data created.")
+    assert subnet["node"]["id"]
+    assert len(subnet["created_relationships"]) == 1
+    assert subnet["created_relationships"][0]["type"] == "CONTAINS"
 
-    print(
-        "\n--- Test 1: Reject inconsistent initial relationships ---"
-    )
-
-    try:
-        create_node(
+    # Attempt to create an interface with inconsistent relationships.
+    # The interface is assigned to a subnet in Network B but belongs
+    # to a VLAN in Network A.
+    with pytest.raises(ValidationError):
+        create_test_node(
             "NetworkInterface",
             {
                 "name": "initial-test-interface",
@@ -130,7 +123,7 @@ try:
                 "ip_address": "10.40.50.10",
                 "status": "active",
             },
-            initial_relationships=[
+            relationships=[
                 {
                     "type": "HAS_INTERFACE",
                     "source": equipment["node"]["id"],
@@ -148,31 +141,3 @@ try:
                 },
             ],
         )
-
-        raise AssertionError(
-            "Inconsistent initial relationships were accepted."
-        )
-
-    except ValidationError:
-        print(
-            "PASSED - Inconsistent initial relationships rejected."
-        )
-
-    print("\nALL TESTS COMPLETED SUCCESSFULLY.")
-
-except Exception as exc:
-    print(f"\nTEST FAILURE: {type(exc).__name__}: {exc}")
-    raise
-
-finally:
-    print("\n--- Cleaning temporary nodes ---")
-
-    for node_id in reversed(created_ids):
-        try:
-            delete_node(node_id)
-            print(f"Cleaned: {node_id}")
-
-        except Exception as exc:
-            print(
-                f"Cleanup warning for {node_id}: {exc}"
-            )

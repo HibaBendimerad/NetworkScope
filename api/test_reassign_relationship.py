@@ -1,52 +1,22 @@
+
 import uuid
 
-from app import app
+import pytest
 
 from database.operations import (
-    create_node,
     create_relationship,
     reassign_relationship,
-    delete_node,
-    _get_database_config,
 )
 
 from database.exceptions import NotFoundError
 
-app.app_context().push()
 
-created_ids = []
+def get_raw_relationship(driver, database, relationship_id):
+    """
+    Retrieve a relationship directly from Neo4j.
 
-
-def unique_mac():
-    value = uuid.uuid4().int
-    return ":".join(
-        f"{(value >> shift) & 0xff:02X}"
-        for shift in (40, 32, 24, 16, 8, 0)
-    )
-
-
-def create_test_node(
-    node_type,
-    properties,
-    initial_relationships=None,
-    device_type=None,
-):
-    result = create_node(
-        node_type,
-        properties,
-        device_type=device_type,
-        initial_relationships=initial_relationships,
-    )
-
-    node_id = result["node"]["id"]
-    created_ids.append(node_id)
-
-    return node_id
-
-
-def get_raw_relationship(relationship_id):
-    driver, database = _get_database_config()
-
+    This helper is used to verify the actual graph state.
+    """
     with driver.session(database=database) as session:
         result = session.run(
             """
@@ -65,9 +35,10 @@ def get_raw_relationship(relationship_id):
         return dict(result) if result else None
 
 
-def get_registry_entry(relationship_id):
-    driver, database = _get_database_config()
-
+def get_registry_entry(driver, database, relationship_id):
+    """
+    Retrieve the permanent relationship registry entry.
+    """
     with driver.session(database=database) as session:
         result = session.run(
             """
@@ -82,16 +53,31 @@ def get_registry_entry(relationship_id):
         return dict(result) if result else None
 
 
-def run_tests():
-    print("\n========== REASSIGN_RELATIONSHIP TESTS ==========\n")
+def test_reassign_relationship_scenarios(
+    create_test_node,
+    unique_mac,
+    neo4j_driver,
+):
+    """
+    Test successful relationship reassignment, property inheritance,
+    complete property replacement, registry preservation, and rollback.
+    """
 
-    site_id = create_test_node(
+    driver, database = neo4j_driver
+
+    # --------------------------------------------------
+    # Prepare test graph
+    # --------------------------------------------------
+
+    site = create_test_node(
         "Site",
         {
             "name": f"Reassign Test Site {uuid.uuid4().hex[:8]}",
             "location": "Test Location",
         },
     )
+
+    site_id = site["node"]["id"]
 
     equipment_a = create_test_node(
         "Equipment",
@@ -102,15 +88,14 @@ def run_tests():
             "mac_address": unique_mac(),
             "status": "active",
         },
-        initial_relationships=[
+        device_type="Router",
+        relationships=[
             {
                 "type": "LOCATED_AT",
                 "source": "new_node",
                 "target": site_id,
             }
         ],
-        device_type="Router",
-
     )
 
     equipment_b = create_test_node(
@@ -122,15 +107,14 @@ def run_tests():
             "mac_address": unique_mac(),
             "status": "active",
         },
-        initial_relationships=[
+        device_type="Router",
+        relationships=[
             {
                 "type": "LOCATED_AT",
                 "source": "new_node",
                 "target": site_id,
             }
         ],
-        device_type="Router",
-
     )
 
     equipment_c = create_test_node(
@@ -142,15 +126,19 @@ def run_tests():
             "mac_address": unique_mac(),
             "status": "active",
         },
-        initial_relationships=[
+        device_type="Router",
+        relationships=[
             {
                 "type": "LOCATED_AT",
                 "source": "new_node",
                 "target": site_id,
             }
         ],
-        device_type="Router",
     )
+
+    equipment_a_id = equipment_a["node"]["id"]
+    equipment_b_id = equipment_b["node"]["id"]
+    equipment_c_id = equipment_c["node"]["id"]
 
     interface_a = create_test_node(
         "NetworkInterface",
@@ -159,10 +147,10 @@ def run_tests():
             "mac_address": unique_mac(),
             "status": "active",
         },
-        initial_relationships=[
+        relationships=[
             {
                 "type": "HAS_INTERFACE",
-                "source": equipment_a,
+                "source": equipment_a_id,
                 "target": "new_node",
             }
         ],
@@ -175,10 +163,10 @@ def run_tests():
             "mac_address": unique_mac(),
             "status": "active",
         },
-        initial_relationships=[
+        relationships=[
             {
                 "type": "HAS_INTERFACE",
-                "source": equipment_b,
+                "source": equipment_b_id,
                 "target": "new_node",
             }
         ],
@@ -191,10 +179,10 @@ def run_tests():
             "mac_address": unique_mac(),
             "status": "active",
         },
-        initial_relationships=[
+        relationships=[
             {
                 "type": "HAS_INTERFACE",
-                "source": equipment_c,
+                "source": equipment_c_id,
                 "target": "new_node",
             }
         ],
@@ -207,14 +195,18 @@ def run_tests():
             "mac_address": unique_mac(),
             "status": "active",
         },
-        initial_relationships=[
+        relationships=[
             {
                 "type": "HAS_INTERFACE",
-                "source": equipment_c,
+                "source": equipment_c_id,
                 "target": "new_node",
             }
         ],
     )
+
+    # --------------------------------------------------
+    # Create original relationship
+    # --------------------------------------------------
 
     old_properties = {
         "bandwidth": 1000,
@@ -226,46 +218,66 @@ def run_tests():
 
     old_relationship = create_relationship(
         "CONNECTED_TO",
-        interface_a,
-        interface_b,
+        interface_a["node"]["id"],
+        interface_b["node"]["id"],
         old_properties,
     )
 
     old_relationship_id = old_relationship["id"]
 
-    print("[SETUP] Test graph created.")
-
-    # -----------------------------------------------------
-    # TEST 1: Successful reassignment with inherited props
-    # -----------------------------------------------------
+    # --------------------------------------------------
+    # Test 1: Successful reassignment with inherited props
+    # --------------------------------------------------
 
     result = reassign_relationship(
         old_relationship_id,
-        interface_c,
-        interface_d,
+        interface_c["node"]["id"],
+        interface_d["node"]["id"],
     )
 
-    old_id = result["deleted_relationship"]["id"]
+    deleted_relationship = result["deleted_relationship"]
     new_relationship = result["created_relationship"]
+
     new_id = new_relationship["id"]
 
-    assert old_id == old_relationship_id
+    assert deleted_relationship["id"] == old_relationship_id
     assert new_id != old_relationship_id
     assert new_relationship["type"] == "CONNECTED_TO"
     assert new_relationship["properties"] == old_properties
 
-    assert get_raw_relationship(old_relationship_id) is None
-    assert get_raw_relationship(new_id) is not None
+    # Verify the original graph relationship was removed.
+    assert (
+        get_raw_relationship(
+            driver,
+            database,
+            old_relationship_id,
+        )
+        is None
+    )
 
-    registry_entry = get_registry_entry(old_relationship_id)
+    # Verify the replacement exists.
+    assert (
+        get_raw_relationship(
+            driver,
+            database,
+            new_id,
+        )
+        is not None
+    )
+
+    # The old registry entry must remain permanently available.
+    registry_entry = get_registry_entry(
+        driver,
+        database,
+        old_relationship_id,
+    )
+
     assert registry_entry is not None
     assert registry_entry["entity_kind"] == "relationship"
 
-    print("[PASS] Test 1 - Reassignment and old registry preservation.")
-
-    # -----------------------------------------------------
-    # TEST 2: Replacement properties are complete
-    # -----------------------------------------------------
+    # --------------------------------------------------
+    # Test 2: Complete replacement properties
+    # --------------------------------------------------
 
     replacement_properties = {
         "bandwidth": 500,
@@ -277,75 +289,49 @@ def run_tests():
 
     result_2 = reassign_relationship(
         new_id,
-        interface_a,
-        interface_b,
+        interface_a["node"]["id"],
+        interface_b["node"]["id"],
         new_properties=replacement_properties,
     )
 
-    new_id_2 = result_2["created_relationship"]["id"]
+    new_relationship_2 = result_2["created_relationship"]
+    new_id_2 = new_relationship_2["id"]
 
     assert new_id_2 != new_id
-    assert (
-        result_2["created_relationship"]["properties"]
-        == replacement_properties
+    assert new_relationship_2["type"] == "CONNECTED_TO"
+    assert new_relationship_2["properties"] == replacement_properties
+
+    # --------------------------------------------------
+    # Test 3: Missing endpoint and transaction rollback
+    # --------------------------------------------------
+
+    current_relationship = get_raw_relationship(
+        driver,
+        database,
+        new_id_2,
     )
 
-    print("[PASS] Test 2 - Complete replacement properties.")
-
-    # -----------------------------------------------------
-    # TEST 3: Missing endpoint must fail
-    # -----------------------------------------------------
-
-    current_relationship = get_raw_relationship(new_id_2)
     assert current_relationship is not None
 
     missing_id = str(uuid.uuid4())
 
-    try:
+    with pytest.raises(NotFoundError):
         reassign_relationship(
             new_id_2,
             missing_id,
-            interface_c,
-        )
-        raise AssertionError(
-            "Expected NotFoundError for missing endpoint."
+            interface_c["node"]["id"],
         )
 
-    except NotFoundError:
-        pass
-
-    after_failure = get_raw_relationship(new_id_2)
+    # The original relationship must remain unchanged.
+    after_failure = get_raw_relationship(
+        driver,
+        database,
+        new_id_2,
+    )
 
     assert after_failure is not None
+    assert after_failure["id"] == current_relationship["id"]
+    assert after_failure["type"] == current_relationship["type"]
     assert after_failure["source_id"] == current_relationship["source_id"]
     assert after_failure["target_id"] == current_relationship["target_id"]
-
-    print("[PASS] Test 3 - Rollback when endpoint is missing.")
-
-    print("\nALL REASSIGN_RELATIONSHIP TESTS PASSED.\n")
-
-
-try:
-    run_tests()
-
-finally:
-    print("\n[CLEANUP] Removing temporary test nodes...")
-
-    # Nodes were created in dependency order:
-    # Site -> Equipment -> NetworkInterface.
-    # Reverse order ensures interfaces are deleted first.
-
-    for node_id in reversed(created_ids):
-        try:
-            delete_node(node_id)
-            print(f"[CLEANUP] Deleted {node_id}")
-
-        except NotFoundError:
-            print(f"[CLEANUP] Already deleted: {node_id}")
-
-        except Exception as exc:
-            print(
-                f"[WARNING] Cleanup failed for {node_id}: {exc}"
-            )
-
-    print("[CLEANUP] Finished.")
+    assert after_failure["properties"] == current_relationship["properties"]
