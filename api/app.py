@@ -3,6 +3,7 @@ from flask import Flask, jsonify
 # Import the application routes.
 from routes.health import health_bp
 from routes.equipment import equipment_bp
+from routes.relationships import relationships_bp
 from dotenv import load_dotenv
 
 # Create the Flask application.
@@ -19,6 +20,7 @@ app.config["NEO4J_DATABASE"] = neo4j_connection.database
 # Register application routes.
 app.register_blueprint(health_bp)
 app.register_blueprint(equipment_bp)
+app.register_blueprint(relationships_bp)
 
 
 # API welcome route.
